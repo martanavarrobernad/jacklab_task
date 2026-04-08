@@ -1,0 +1,175 @@
+import u3
+import time
+import random
+import os
+import pandas as pd
+from psychopy import visual, core, event, sound
+
+# ============================================================================
+# 1. GESTIÓN DE ARCHIVOS Y SUJETOS
+# ============================================================================
+DATA_DIR = "data"
+if not os.path.exists(DATA_DIR):
+    os.makedirs(DATA_DIR)
+
+def obtener_info_sesion():
+    sub_id = 1
+    run_id = 1
+    
+    # Listar carpetas de sujetos: sub-01, sub-02...
+    sujetos = sorted([d for d in os.listdir(DATA_DIR) if d.startswith("sub-")])
+    
+    if sujetos:
+        ultimo_sub = sujetos[-1]
+        sub_path = os.path.join(DATA_DIR, ultimo_sub)
+        # Contar cuántos archivos .csv de runs hay dentro
+        runs_existentes = sorted([f for f in os.listdir(sub_path) if "run-" in f and f.endswith(".csv")])
+        
+        if len(runs_existentes) < 8:
+            # Continuar con el sujeto actual
+            sub_id = int(ultimo_sub.split("-")[1])
+            run_id = len(runs_existentes) + 1
+        else:
+            # Sujeto completado, crear uno nuevo
+            sub_id = int(ultimo_sub.split("-")[1]) + 1
+            run_id = 1
+            
+    # Crear carpeta del sujeto si no existe
+    sub_str = f"sub-{sub_id:02d}"
+    run_str = f"run-{run_id:02d}"
+    final_path = os.path.join(DATA_DIR, sub_str)
+    if not os.path.exists(final_path):
+        os.makedirs(final_path)
+        
+    return sub_str, run_str, final_path
+
+SUBJECT_ID, RUN_ID, SAVE_PATH = obtener_info_sesion()
+FILENAME = f"{SUBJECT_ID}_{RUN_ID}_task-spinal_events.csv"
+FULL_SAVE_PATH = os.path.join(SAVE_PATH, FILENAME)
+
+# ============================================================================
+# 2. CONFIGURACIÓN DE HARDWARE (LabJack U3)
+# ============================================================================
+try:
+    dev = u3.U3()
+    dev.getFeedback(u3.BitDirWrite(4, 1)) # FIO4: Golpe + Marca
+    dev.getFeedback(u3.BitDirWrite(5, 1)) # FIO5: Marca Omisión
+except Exception as e:
+    print(f"ERROR HARDWARE: {e}")
+    core.quit()
+
+# ============================================================================
+# 3. PARÁMETROS Y SONIDOS
+# ============================================================================
+N_BLOQUES = 8
+TRIALS_POR_BLOQUE = 400
+PREP_TIME = 0.300
+RESP_WINDOW_FIX = 0.600
+DUR_SONIDO = 0.050
+
+sonido_A = sound.Sound(880, secs=DUR_SONIDO)
+sonido_B = sound.Sound(440, secs=DUR_SONIDO)
+
+win = visual.Window([1920, 1080], fullscr=True, color="black", units="deg")
+fixation = visual.TextStim(win, text="+", color="white", height=2)
+txt_instr = visual.TextStim(win, text="", color="white", height=1.5, wrapWidth=30)
+
+# ============================================================================
+# 4. FUNCIONES DE LÓGICA
+# ============================================================================
+
+def enviar_triggers(estimular):
+    if estimular:
+        dev.getFeedback(u3.BitStateWrite(4, 1))
+        core.wait(0.005)
+        dev.getFeedback(u3.BitStateWrite(4, 0))
+    else:
+        dev.getFeedback(u3.BitStateWrite(5, 1))
+        core.wait(0.005)
+        dev.getFeedback(u3.BitStateWrite(5, 0))
+
+def ejecutar_ensayo(tipo, trial_idx):
+    # Lógica de asignación
+    if tipo == 'std1':
+        snd, es_fisico = sonido_A, True
+    elif tipo == 'std2':
+        snd, es_fisico = sonido_B, False
+    elif tipo == 'dev_omision':
+        snd, es_fisico = sonido_A, False
+    elif tipo == 'dev_inesperado':
+        snd, es_fisico = sonido_B, True
+
+    # --- Ejecución y Toma de Tiempos ---
+    t_onset_sonido = core.getTime()
+    snd.play()
+    
+    core.wait(PREP_TIME)
+    
+    t_onset_trigger = core.getTime()
+    enviar_triggers(es_fisico)
+    
+    jitter = random.choice([0.050, 0.075, 0.100, 0.125, 0.150])
+    core.wait(RESP_WINDOW_FIX + jitter)
+    t_offset_ensayo = core.getTime()
+
+    # Retornar datos para el CSV
+    return {
+        'trial': trial_idx,
+        'tipo': tipo,
+        'sonido': 'A' if snd == sonido_A else 'B',
+        'estimulacion': 1 if es_fisico else 0,
+        'jitter': jitter,
+        'onset_sonido': t_onset_sonido,
+        'onset_trigger': t_onset_trigger,
+        'duracion_total': t_offset_ensayo - t_onset_sonido
+    }
+
+def generar_secuencia():
+    criticos = (['dev_omision'] * 50) + (['dev_inesperado'] * 50)
+    random.shuffle(criticos)
+    estandares = (['std1'] * 150) + (['std2'] * 150)
+    random.shuffle(estandares)
+    
+    secuencia = []
+    for ev in criticos:
+        n_racha = random.randint(3, 6)
+        for _ in range(n_racha):
+            if estandares: secuencia.append(estandares.pop())
+        secuencia.append(ev)
+    while estandares:
+        secuencia.append(estandares.pop())
+    return secuencia[:TRIALS_POR_BLOQUE]
+
+# ============================================================================
+# 5. BUCLE PRINCIPAL
+# ============================================================================
+
+txt_instr.text = f"Sujeto: {SUBJECT_ID} | Bloque: {RUN_ID}\n\nPresione tecla para iniciar."
+txt_instr.draw(); win.flip(); event.waitKeys()
+
+fixation.draw(); win.flip()
+core.wait(1.0)
+
+# Lista para guardar los datos de este bloque
+datos_bloque = []
+
+secuencia_actual = generar_secuencia()
+for i, tipo_trial in enumerate(secuencia_actual):
+    res = ejecutar_ensayo(tipo_trial, i + 1)
+    datos_bloque.append(res)
+    
+    if 'escape' in event.getKeys():
+        # Guardado de emergencia si se pulsa escape
+        df_emergencia = pd.DataFrame(datos_bloque)
+        df_emergencia.to_csv(FULL_SAVE_PATH.replace(".csv", "_PARTIAL.csv"), index=False)
+        win.close(); core.quit()
+
+# Guardar datos al finalizar el bloque
+df = pd.DataFrame(datos_bloque)
+df.to_csv(FULL_SAVE_PATH, index=False)
+
+txt_instr.text = f"Bloque {RUN_ID} finalizado y guardado.\nSaliendo..."
+txt_instr.draw(); win.flip(); core.wait(2)
+
+win.close()
+core.quit()
